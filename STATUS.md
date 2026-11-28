@@ -10,7 +10,9 @@
   been run on purpose yet (left for later, at the Amiral's word). The release check and the watch read only
   `/version`.
 - Pipeline brought to fleet's current standard (the tests and a key scan on every pull request, the corrected
-  watch): built on `fleet/2026-11-28-build-pipeline-standard` (2904bdf), review passed. Back to the
-  builder for round 2 (fleet's corrected checks, and the scenarios seen after delivery); not pushed. Nothing a visitor sees changes, and no release follows.
+  watch): round 2 built on `fleet/2026-11-28-build-pipeline-standard` (1dd10ef); a range git cannot read still
+  passed the scan. The Amiral answered A on 2026-11-28: fleet's scanner fixed (exits 2), the builder copies it
+  in round 3, then the review and the delivery. Not pushed. Nothing a visitor sees changes, and no release
+  follows.
 
 ## Later
