@@ -21,6 +21,8 @@ One small web service, Python's standard library only ([0001](adr/0001-sales-tax
 ## Going online
 
 A container (`Dockerfile`, runs as `nobody`, built with the commit it comes from) on Cloud Run, at most 2
-copies, through fleet's pipeline: `.github/workflows/` (release, preview, cleanup, watch), settings in
-`.github/pipeline.env`. Online, `STATS_KEY` comes from Secret Manager, by name. The release check, the
+copies, through fleet's pipeline: `.github/workflows/` (checks, release, preview, cleanup, watch), settings in
+`.github/pipeline.env`. Every pull request and every change of main runs "Checks": the tests
+(`CHECK_COMMAND`) and a key scan of the new commits (`.github/secrets.py`); a scan that cannot read the
+commits fails. Online, `STATS_KEY` comes from Secret Manager, by name. The release check, the
 previews' check and the watch read `/version` only.

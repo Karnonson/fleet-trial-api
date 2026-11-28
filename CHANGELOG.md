@@ -4,6 +4,19 @@ All notable changes to this project are written here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-11-28
+
+### Changed
+
+- Nothing a visitor or a caller of the service sees changes. Behind it, every change is tested and read for
+  keys before it is merged: each pull request and each change of main runs the 40 tests and reads the new
+  commits for keys, and fails when a test fails, a key of a known shape is found, or the commits cannot be
+  read.
+
+### Fixed
+
+- The watch of the site is the corrected one: it reads the site as fleet's standard now does.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
