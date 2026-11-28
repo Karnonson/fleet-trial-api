@@ -38,7 +38,10 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then RANGE="origin/$GITHUB_BASE_REF..HEAD"; else RANGE="${BEFORE:-HEAD~1}..HEAD"; fi
           git rev-parse --verify --quiet "${RANGE%%..*}" > /dev/null || RANGE="HEAD~1..HEAD"
-          python3 .github/secrets.py range . "$RANGE" > "$RUNNER_TEMP/found" || true
+          code=0; python3 .github/secrets.py range . "$RANGE" > "$RUNNER_TEMP/found" 2> "$RUNNER_TEMP/scan.err" || code=$?
+          # 0: nothing found. 1: something found, sorted below. Anything else: the reading itself failed, and a
+          # reading that did not happen must never pass for a clean one.
+          if [ "$code" -gt 1 ]; then echo "::error::The commits of $RANGE could not be read: $(head -c 300 "$RUNNER_TEMP/scan.err")"; exit 1; fi
           # A known shape (a provider's key, a private key) fails the run. A guess from a name (a long value
           # given to something called KEY or TOKEN) is said, and left to the person reading.
           grep "a value given to a name" "$RUNNER_TEMP/found" | sed 's/^/::warning::Read this line: /' || true
