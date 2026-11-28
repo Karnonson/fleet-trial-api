@@ -38,4 +38,5 @@ as `STATS_KEY`. Its value is never written in this repository.
 ## Going online
 
 Fleet's Cloud Run pipeline (`.github/workflows/`, settings in `.github/pipeline.env`): `release`, `open`,
-`go-back` and `where` by hand, a preview for each pull request that is ready, the nightly cleanup and the watch.
+`go-back` and `where` by hand, the tests and a key scan on every pull request and every change of main
+(`checks`), a preview for each pull request that is ready, the nightly cleanup and the watch.
