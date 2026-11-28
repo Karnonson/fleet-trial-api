@@ -10,7 +10,7 @@
   been run on purpose yet (left for later, at the Amiral's word). The release check and the watch read only
   `/version`.
 - Pipeline brought to fleet's current standard (the tests and a key scan on every pull request, the corrected
-  watch): built on `fleet/2026-11-28-build-pipeline-standard` (2904bdf), review passed. Ready to
-  deliver; not pushed. Nothing a visitor sees changes, and no release follows.
+  watch): built on `fleet/2026-11-28-build-pipeline-standard` (2904bdf), review passed. Back to the
+  builder for round 2 (fleet's corrected checks, and the scenarios seen after delivery); not pushed. Nothing a visitor sees changes, and no release follows.
 
 ## Later
