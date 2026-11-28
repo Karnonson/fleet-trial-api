@@ -1,6 +1,9 @@
 """The sales tax service: one small web service, the standard library only.
 
-    GET /tax?amount=100.00&province=QC   the tax lines and the total; any website may read it
+    POST /tax, form body amount=100.00&province=QC
+                                         the tax lines and the total; any website may read it. The amount
+                                         is never in the address (a platform's request log keeps addresses):
+                                         GET /tax, or an address with a query, is refused, never calculated
     GET /count                           how many calculations this copy answered; needs the key
                                          (header "Authorization: Bearer <key>")
     GET /version                         the commit the service was built from
@@ -8,6 +11,7 @@
 Settings come from the environment: STATS_KEY (the key for the count, required: the service will not start
 without it), COMMIT (the commit, fixed into the image at build time), PORT (8080 by default).
 The log holds the method, the path without its query, and the status: never an amount, never the key.
+Only POST /tax counts, so a HEAD or a GET is never counted as a calculation.
 """
 import hmac
 import json
@@ -21,6 +25,9 @@ from urllib.parse import parse_qs, urlsplit
 import salestax
 
 LONGEST = 2000          # characters: the longest address, and the longest body, the service reads
+FORM = "application/x-www-form-urlencoded"
+IN_THE_BODY = ("Send the amount in the body, never in the address: a calculation is asked with POST /tax "
+               "and a form body (amount, province), like amount=100.00&province=QC.")
 NOTE = ("This count is of this running copy only. It starts again at zero each time the copy starts; "
         "other copies count on their own.")
 
@@ -55,7 +62,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- answers -------------------------------------------------------------------------------------------
 
-    def answer(self, status, body):
+    def answer(self, status, body, allow=None):
         data = json.dumps(body, indent=2).encode() + b"\n"
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -63,17 +70,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if allow:
+            self.send_header("Allow", allow)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def refuse(self, status, message):
-        self.answer(status, {"error": message})
+    def refuse(self, status, message, allow=None):
+        self.answer(status, {"error": message}, allow)
 
     def send_error(self, code, message=None, explain=None):
         """Every error of http.server itself (a malformed request, a line too long) in the same plain form."""
         words = {400: "The request is malformed.", 414: "The address is too long.",
-                 431: "The request's headers are too long.", 501: "This method is not allowed: use GET."}
+                 431: "The request's headers are too long.", 501: "This method is not allowed."}
         self.close_connection = True
         self.refuse(405 if code == 501 else code, words.get(code, "The request was refused."))
 
@@ -88,41 +97,75 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- routes --------------------------------------------------------------------------------------------
 
-    def do_GET(self):
+    def body(self):
+        """The request's body, at most LONGEST characters, or None once a refusal is sent."""
         if len(self.path) > LONGEST:
-            return self.refuse(414, f"The address is too long: at most {LONGEST} characters.")
+            self.refuse(414, f"The address is too long: at most {LONGEST} characters.")
+            return None
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self.refuse(411, "Send the body with a Content-Length.")
+            return None
         size = self.headers.get("Content-Length")
-        if size is not None:
-            if not size.isdigit():
-                return self.refuse(400, "The request is malformed.")
-            if int(size) > LONGEST:
-                self.close_connection = True
-                return self.refuse(413, f"The request is too long: at most {LONGEST} characters.")
-            self.rfile.read(int(size))              # read and set aside: a GET needs no body
+        if size is None:
+            return b""
+        if not (size.isascii() and size.isdigit()):
+            self.close_connection = True
+            self.refuse(400, "The request is malformed.")
+            return None
+        if int(size) > LONGEST:
+            self.close_connection = True
+            self.refuse(413, f"The request is too long: at most {LONGEST} characters.")
+            return None
+        return self.rfile.read(int(size))
+
+    def do_GET(self):
+        if self.body() is None:
+            return
         where = urlsplit(self.path)
         if where.path == "/tax":
-            return self.tax(where.query)
+            return self.refuse(405, IN_THE_BODY, allow="POST, OPTIONS")
         if where.path == "/count":
             return self.count()
         if where.path == "/version":
             return self.answer(200, {"commit": self.copy.commit})
-        return self.refuse(404, "Not found: this service answers /tax, /count and /version.")
+        return self.refuse(404, "Not found: this service answers POST /tax, GET /count and GET /version.")
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        body = self.body()
+        if body is None:
+            return
+        where = urlsplit(self.path)
+        if where.path != "/tax":
+            if where.path in ("/count", "/version"):
+                return self.not_allowed()
+            return self.refuse(404, "Not found: this service answers POST /tax, GET /count and GET /version.")
+        if where.query or self.path.endswith("?"):
+            return self.refuse(400, IN_THE_BODY)
+        kind = (self.headers.get("Content-Type") or FORM).split(";")[0].strip().lower()
+        if kind != FORM:
+            return self.refuse(415, f"Send the body as {FORM}, like amount=100.00&province=QC.")
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return self.refuse(400, "The body must be UTF-8 text, like amount=100.00&province=QC.")
+        self.tax(text)
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST")
         self.send_header("Access-Control-Max-Age", "86400")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def not_allowed(self):
         self.close_connection = True
-        self.refuse(405, "This method is not allowed: use GET.")
+        self.refuse(405, "This method is not allowed here: POST /tax, GET /count, GET /version.")
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = not_allowed
+    do_PUT = do_PATCH = do_DELETE = not_allowed
 
     def tax(self, query):
         asked = parse_qs(query, keep_blank_values=True)

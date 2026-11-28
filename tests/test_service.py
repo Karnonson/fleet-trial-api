@@ -64,7 +64,22 @@ class Copy:
             parts.append(f"province={province}")
         if amount is not None:
             parts.append(f"amount={amount}")
-        return self.ask("/tax?" + "&".join(parts))
+        return self.form("&".join(parts))
+
+    def form(self, body, path="/tax", headers=None):
+        """A calculation as a browser's form sends it: POST, the amount in the body, never in the address."""
+        return self.ask(path, method="POST", body=body.encode(),
+                        headers={"Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
+
+    def raw(self, request):
+        """Bytes sent as they are, for what http.client will not send; the status line read back."""
+        with socket.create_connection((self.host, self.port), timeout=10) as link:
+            link.sendall(request)
+            seen = b""
+            while chunk := link.recv(4000):
+                seen += chunk
+        head, _, body = seen.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(body) if body else None
 
     def count(self, key=None):
         return self.ask("/count", headers={"Authorization": f"Bearer {key}"} if key is not None else {})
@@ -188,22 +203,82 @@ class US1TheTaxOfAnAmount(WithACopy):
         self.assertEqual(self.copy.tax("200", "QC")[1]["lines"][1]["amount"], "19.95")
 
     def test_amount_given_twice_is_refused(self):
-        self.assertRefused(self.copy.ask("/tax?province=QC&amount=1&amount=2"), says="Give amount once")
+        self.assertRefused(self.copy.form("province=QC&amount=1&amount=2"), says="Give amount once")
+
+    def test_province_given_twice_is_refused(self):
+        self.assertRefused(self.copy.form("province=QC&amount=1&province=ON"), says="Give province once")
+        self.assertRefused(self.copy.form("province=QC&amount=1&province=QC"), says="Give province once")
+
+    def test_a_body_length_that_is_not_digits_is_refused(self):
+        for size in [b"ten", b"-5", b"1e3", b"+12", b"\xd9\xa1\xd9\xa2", b"\xb2"]:   # \xb2 is "²": isdigit()
+            with self.subTest(size=size):
+                status, data = self.copy.raw(b"POST /tax HTTP/1.1\r\nHost: x\r\nContent-Type: "
+                                             b"application/x-www-form-urlencoded\r\nContent-Length: " + size +
+                                             b"\r\nConnection: close\r\n\r\namount=1&province=QC")
+                self.assertEqual((status, list(data)), (400, ["error"]))
+
+    def test_risk_an_amount_in_the_address_is_never_calculated(self):
+        before = self.counted()
+        for method, path, body in [("GET", "/tax?amount=100.00&province=QC", None),
+                                   ("HEAD", "/tax?amount=100.00&province=QC", None),
+                                   ("GET", "/tax", None),
+                                   ("POST", "/tax?amount=100.00&province=QC", b""),
+                                   ("POST", "/tax?amount=100.00&province=QC", b"amount=100.00&province=QC"),
+                                   ("POST", "/tax?province=QC", b"amount=100.00"),
+                                   ("POST", "/tax?", b"amount=100.00&province=QC")]:
+            with self.subTest(method=method, path=path):
+                status, data, _ = self.copy.ask(path, method=method, body=body, headers={
+                    "Content-Type": "application/x-www-form-urlencoded"} if body is not None else {})
+                self.assertIn(status, (400, 405))
+                if method != "HEAD":
+                    self.assertEqual(list(data), ["error"])
+                    self.assertIn("in the body", data["error"])
+        self.assertEqual(self.counted(), before)
+
+    def test_get_tax_says_to_send_the_amount_in_the_body(self):
+        status, data, reply = self.copy.ask("/tax?amount=100.00&province=QC")
+        self.assertEqual(status, 405)
+        self.assertEqual(data["error"], "Send the amount in the body, never in the address: a calculation is "
+                                        "asked with POST /tax and a form body (amount, province), "
+                                        "like amount=100.00&province=QC.")
+        self.assertEqual(reply.getheader("Allow"), "POST, OPTIONS")
+
+    def test_a_body_of_another_kind_is_refused(self):
+        for kind in ["application/json", "text/plain", "multipart/form-data; boundary=x"]:
+            with self.subTest(kind=kind):
+                self.assertRefused(self.copy.ask("/tax", method="POST", body=b"amount=100&province=QC",
+                                                 headers={"Content-Type": kind}), status=415, says="form")
+        self.assertRefused(self.copy.ask("/tax", method="POST", body=b"amount=\xff&province=QC",
+                                         headers={"Content-Type": "application/x-www-form-urlencoded"}),
+                           says="UTF-8")
+
+    def test_a_form_with_a_charset_or_no_type_is_read(self):
+        for headers in [{"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}, {}]:
+            with self.subTest(headers=headers):
+                status, data, _ = self.copy.ask("/tax", method="POST", body=b"amount=100.00&province=QC",
+                                                headers=headers)
+                self.assertEqual((status, data["total"]), (200, "114.98"))
 
     def test_an_address_the_service_does_not_have_answers_not_found_in_the_same_form(self):
-        self.assertRefused(self.copy.ask("/taxes?amount=100&province=QC"), status=404, says="Not found")
+        self.assertRefused(self.copy.form("amount=100&province=QC", path="/taxes"), status=404, says="Not found")
         self.assertRefused(self.copy.ask("/"), status=404, says="Not found")
 
     def test_another_method_is_refused_in_the_same_form(self):
-        self.assertRefused(self.copy.ask("/tax?amount=100&province=QC", method="POST", body=b""), status=405)
-        self.assertRefused(self.copy.ask("/tax?amount=100&province=QC", method="PROPFIND"), status=405)
+        self.assertRefused(self.copy.ask("/tax", method="PUT", body=b"amount=100&province=QC"), status=405)
+        self.assertRefused(self.copy.ask("/tax", method="PROPFIND"), status=405)
+        self.assertRefused(self.copy.form("amount=100&province=QC", path="/version"), status=405)
+        self.assertRefused(self.copy.form("amount=100&province=QC", path="/count"), status=405)
 
     def test_risk_too_long_an_address_is_refused(self):
-        self.assertRefused(self.copy.tax("1" + "0" * 2000, "QC"), status=414, says="too long")
-        self.assertRefused(self.copy.ask("/tax?province=QC&amount=1&pad=" + "x" * 2000), status=414)
+        self.assertRefused(self.copy.form("amount=1&province=QC", path="/tax?pad=" + "x" * 2000), status=414,
+                           says="too long")
+        self.assertRefused(self.copy.ask("/version?pad=" + "x" * 2000), status=414)
 
     def test_risk_too_long_a_body_is_refused(self):
-        self.assertRefused(self.copy.ask("/tax?amount=100&province=QC", body=b"x" * 2001), status=413)
+        self.assertRefused(self.copy.tax("1" + "0" * 2000, "QC"), status=413, says="too long")
+        self.assertRefused(self.copy.form("amount=100&province=QC&pad=" + "x" * 1980), status=413)
+        status, data, _ = self.copy.form("amount=100&province=QC&pad=" + "x" * 1970)   # 2000 exactly
+        self.assertEqual(status, 200)
 
     def test_the_version_page_names_the_commit(self):
         status, data, _ = self.copy.ask("/version")
@@ -213,21 +288,22 @@ class US1TheTaxOfAnAmount(WithACopy):
 
 class US2FromAVisitorsBrowser(WithACopy):
     def test_any_other_address_may_read_the_answer(self):
-        status, data, reply = self.copy.ask("/tax?amount=100.00&province=QC",
-                                            headers={"Origin": "https://quote.example.test"})
+        status, data, reply = self.copy.form("amount=100.00&province=QC",
+                                             headers={"Origin": "https://quote.example.test"})
         self.assertEqual((status, data["total"]), (200, "114.98"))
         self.assertEqual(reply.getheader("Access-Control-Allow-Origin"), "*")
 
     def test_a_refusal_can_be_read_too(self):
-        _, _, reply = self.copy.ask("/tax?amount=ten&province=QC", headers={"Origin": "https://example.test"})
+        _, _, reply = self.copy.form("amount=ten&province=QC", headers={"Origin": "https://example.test"})
         self.assertEqual(reply.getheader("Access-Control-Allow-Origin"), "*")
 
     def test_a_preflight_is_answered(self):
         status, _, reply = self.copy.ask("/tax", method="OPTIONS",
                                          headers={"Origin": "https://example.test",
-                                                  "Access-Control-Request-Method": "GET"})
+                                                  "Access-Control-Request-Method": "POST"})
         self.assertEqual(status, 204)
         self.assertEqual(reply.getheader("Access-Control-Allow-Origin"), "*")
+        self.assertIn("POST", reply.getheader("Access-Control-Allow-Methods"))
 
 
 class US3TheCount(WithACopy):
@@ -249,8 +325,15 @@ class US3TheCount(WithACopy):
         self.copy.tax("ten", "QC")
         self.copy.tax("100", "XX")
         self.copy.ask("/nowhere")
-        self.copy.ask("/tax?amount=100&province=QC", body=b"x" * 2001)
+        self.copy.form("amount=100&province=QC&pad=" + "x" * 2000)
+        self.copy.ask("/tax?amount=100&province=QC")
         self.assertEqual(self.counted(), before + 1)
+
+    def test_a_head_request_is_never_counted(self):
+        before = self.counted()
+        for path in ["/tax", "/tax?amount=100&province=QC", "/version", "/count"]:
+            self.copy.ask(path, method="HEAD")
+        self.assertEqual(self.counted(), before)
 
     def test_risk_no_key_is_refused_and_shows_no_number(self):
         self.copy.tax("100", "QC")
@@ -270,10 +353,13 @@ class US3TheCount(WithACopy):
         self.assertEqual(reply.getheader("Cache-Control"), "no-store")
 
     def test_risk_the_key_is_never_in_an_answer(self):
-        for path in ["/count", "/version", "/tax?amount=1&province=QC", "/nowhere"]:
+        for method, path in [("GET", "/count"), ("GET", "/version"), ("POST", "/tax"), ("GET", "/tax"),
+                             ("GET", "/nowhere")]:
             for key in [self.copy.key, "wrong"]:
                 link = http.client.HTTPConnection(self.copy.host, self.copy.port, timeout=10)
-                link.request("GET", path, headers={"Authorization": f"Bearer {key}"})
+                link.request(method, path, body=b"amount=1&province=QC" if method == "POST" else None,
+                             headers={"Authorization": f"Bearer {key}",
+                                      "Content-Type": "application/x-www-form-urlencoded"})
                 reply = link.getresponse()
                 seen = reply.read().decode() + str(reply.getheaders())
                 link.close()
@@ -307,16 +393,20 @@ class TheLog(WithACopy):
         self.copy.tax("8765.4x", "QC")
         self.copy.count(self.copy.key)
         self.copy.count(self.copy.key + "x")
-        self.copy.ask("/tax?amount=5555.55&province=QC", body=b"x" * 2001)
+        self.copy.form("amount=5555.55&province=QC&pad=" + "x" * 2000)
         self.copy.ask("/tax?amount=6666.66&province=QC&" + "y" * 70000)          # past http.server's own cap
         self.copy.ask("/tax?amount=7777.77", method="PROPFIND")
+        self.copy.ask("/tax?amount=1111.11&province=QC")
+        self.copy.form("amount=9999.11&province=QC", path="/tax?amount=9999.22")
+        self.copy.ask("/tax", method="POST", body=b"amount=4444.44&province=QC", headers={"Content-Type": "text/plain"})
         for raw in [b"GET /tax?amount=3333.33 HTTP/1.1 extra\r\n\r\n", b"GET /tax?amount=2222.22 HTTP/9.9\r\n\r\n"]:
             with socket.create_connection((self.copy.host, self.copy.port), timeout=10) as link:
                 link.sendall(raw)
                 self.assertIn(b"The request", link.recv(4000) + link.recv(4000))
         log = self.copy.log.getvalue()
-        self.assertIn("GET /tax 200", log)
-        for never in ["4321", "8765", "5555", "6666", "7777", "3333", "2222", MADE_UP_KEY]:
+        self.assertIn("POST /tax 200", log)
+        for never in ["4321", "8765", "5555", "6666", "7777", "3333", "2222", "1111", "9999", "4444",
+                      "amount", MADE_UP_KEY]:
             self.assertNotIn(never, log)
 
 

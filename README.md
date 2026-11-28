@@ -10,11 +10,17 @@ for each of the 13 province and territory codes, with the rates in force from 20
 
 | Address | What it answers |
 |---|---|
-| `GET /tax?amount=100.00&province=QC` | Each tax line (tax, rate, amount), the amount, the code, the total and the date the rates hold from. Any website may read it from a visitor's browser |
+| `POST /tax` with the form body `amount=100.00&province=QC` | Each tax line (tax, rate, amount), the amount, the code, the total and the date the rates hold from. Any website may read it from a visitor's browser, with no preflight (a form body is a simple request) |
 | `GET /count` with the header `Authorization: Bearer <key>` | How many calculations this running copy answered, and when it started. Refused without the key |
 | `GET /version` | The commit the service was built from |
 
 A refusal, and an address the service does not have, answer `{"error": "<what is wrong>"}`.
+
+The amount is never sent in the address, because a platform's request log (Cloud Run's) keeps every address
+in full. `GET /tax`, and a `POST /tax` with anything after `?`, are refused and never calculated: the refusal
+says to send the amount in the body. Only a `POST /tax` that is answered counts as a calculation.
+
+    curl -d amount=100.00 -d province=QC http://127.0.0.1:8080/tax
 
 ## Commands
 
