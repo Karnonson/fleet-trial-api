@@ -9,5 +9,8 @@
   the count without the key is refused. The way back is one step, to the setup's placeholder page; it has not
   been run on purpose yet (left for later, at the Amiral's word). The release check and the watch read only
   `/version`.
+- Pipeline brought to fleet's current standard (the tests and a key scan on every pull request, the corrected
+  watch): built on `fleet/2026-11-28-build-pipeline-standard` (2904bdf), checked on this machine, in review.
+  Not pushed. Nothing a visitor sees changes, and no release follows.
 
 ## Later
