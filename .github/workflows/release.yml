@@ -1,0 +1,276 @@
+# Fleet's Cloud Run pipeline, copied once into this project (fleet: pipelines/cloud-run.md). This copy is the
+# project's own. Three actions, one run at a time, and `where`, which changes nothing:
+#   release  builds a commit of main, puts it online where no visitor reaches it, checks it, and stops
+#   open     sends the visitors to the release that was checked
+#   go-back  sends the visitors back to the release that served before
+#   where    says which commit the visitors are on, and what is waiting
+# Each run ends with one line starting "PIPELINE:" that says where the service stands.
+name: Release
+# The run is named after its action: the watch reads these names to know when a release was last opened.
+run-name: ${{ inputs.action }}${{ inputs.commit && format(' {0}', inputs.commit) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: release, open, go-back, or where (changes nothing)
+        type: choice
+        options: [release, open, go-back, where]
+        default: release
+      commit:
+        description: "release only: the commit of main to release (empty: the newest)"
+        type: string
+        default: ""
+
+# Reading the code, asking Google for a short-lived identity, and writing an issue when a release that was
+# just opened fails. Nothing else.
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+# A second run waits for the first: releases never interleave.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: ${{ inputs.action }}
+    # Google refuses any other branch too (setup.sh); this only says so sooner.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.PIPELINE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+
+      - name: Read the settings
+        run: |
+          grep -E '^[A-Z][A-Z0-9_]*=' .github/pipeline.env >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      # The commit must be on main: a release is never built from a branch.
+      - name: Refuse a commit that is not on main
+        if: inputs.action == 'release'
+        run: |
+          git fetch --quiet origin main
+          git merge-base --is-ancestor "$COMMIT" origin/main \
+            || { echo "::error::$COMMIT is not on main."; exit 1; }
+
+      - name: Get a short-lived identity from Google
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.RELEASE_IDENTITY }}
+
+      # A runner of the project's own may lack Google's and GitHub's command-line tools; GitHub's has both.
+      - name: Look for the tools
+        run: |
+          if command -v gcloud >/dev/null; then echo "HAVE_GCLOUD=1" >> "$GITHUB_ENV"; fi
+          command -v gh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gh; }
+
+      - name: Install gcloud
+        if: env.HAVE_GCLOUD != '1'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      # What the project keeps out of its repository (a key every browser receives, an address, an id) is
+      # more BUILD_ and SET_ lines, held as one secret of Secret Manager. They join the others here, and
+      # this log hides their values.
+      - name: Read the settings kept out of the repository
+        if: inputs.action == 'release' && env.PRIVATE_SETTINGS != ''
+        run: |
+          gcloud secrets versions access latest --secret "$PRIVATE_SETTINGS" --project "$GCP_PROJECT" > "$RUNNER_TEMP/private" 2> "$RUNNER_TEMP/private.err" || {
+            echo "::error::The settings kept out of the repository cannot be read ($PRIVATE_SETTINGS): $(grep -m1 '^ERROR' "$RUNNER_TEMP/private.err" | head -c 300)"
+            exit 1; }
+          grep -E '^(BUILD|SET)_[A-Z0-9_]+=' "$RUNNER_TEMP/private" > "$RUNNER_TEMP/lines" || true
+          rm -f "$RUNNER_TEMP/private"
+          while IFS= read -r line; do
+            [ -z "${line#*=}" ] || echo "::add-mask::${line#*=}"
+          done < "$RUNNER_TEMP/lines"
+          sed -E 's/^//' "$RUNNER_TEMP/lines" >> "$GITHUB_ENV"
+          echo "PRIVATE_NAMES=$(cut -d= -f1 "$RUNNER_TEMP/lines" | sed -E 's/^//' | tr '\n' ' ')" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/lines"
+
+      # Prints "<label> <revision> <percent> <address>" for each line of the service's traffic.
+      - name: Read where the service stands
+        run: |
+          cat > "$RUNNER_TEMP/traffic" <<'PY'
+          import json, subprocess, sys, os
+          e = os.environ
+          s = json.loads(subprocess.check_output(["gcloud", "run", "services", "describe", e["SERVICE"],
+              "--project", e["GCP_PROJECT"], "--region", e["GCP_REGION"], "--format", "json"]))
+          rows = s["status"].get("traffic", [])
+          want = sys.argv[1]
+          if want == "url":
+              print(s["status"]["url"])
+          elif want == "serving":
+              print(next((r["revisionName"] for r in rows if r.get("percent") == 100), ""))
+          else:
+              r = next((r for r in rows if r.get("tag") == want), None)
+              print(f'{r["revisionName"]} {r["url"]}' if r else "")
+          PY
+          echo "TRAFFIC=python3 $RUNNER_TEMP/traffic" >> "$GITHUB_ENV"
+          # The first call to Google. A refusal must stop here, saying so, not look like an empty service.
+          python3 "$RUNNER_TEMP/traffic" url > /dev/null 2> "$RUNNER_TEMP/refusal" || {
+            echo "::error::Google refused this run, or the service cannot be read: $(grep -m1 -o -E "Permission [^(]*denied|NOT_FOUND[^,]*|ERROR: [^:]*:[^:]*" "$RUNNER_TEMP/refusal" | head -c 200)"
+            exit 1; }
+          echo "RUN=gcloud run services update-traffic $SERVICE --project $GCP_PROJECT --region $GCP_REGION --quiet" >> "$GITHUB_ENV"
+
+      # ---------------------------------------------------------------- release
+      - name: Build and store the image
+        if: inputs.action == 'release'
+        run: |
+          IMAGE="$GCP_REGION-docker.pkg.dev/$GCP_PROJECT/$IMAGE_STORE/$SERVICE:$COMMIT"
+          gcloud auth configure-docker "$GCP_REGION-docker.pkg.dev" --quiet
+          ADDRESS="${PUBLIC_ADDRESS:-$($TRAFFIC url)}"
+          NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "NOW=$NOW" >> "$GITHUB_ENV"
+          # The project's own settings: {commit}, {address} and {time} are filled in.
+          fill() { local v="${1#*=}"; v="${v//\{commit\}/$COMMIT}"; v="${v//\{time\}/$NOW}"; printf '%s' "${v//\{address\}/$ADDRESS}"; }
+          # A kept-out value is hidden in this log once filled in, too.
+          while IFS= read -r line; do
+            name="${line%%=*}"; value="$(fill "$line")"
+            case " $PRIVATE_NAMES " in *" $name "*) [ "$value" = "$ADDRESS" ] || [ -z "$value" ] || echo "::add-mask::$value" ;; esac
+          done < <(env | grep -E '^(BUILD|SET)_[A-Z0-9_]+=' || true)
+          build=()
+          while IFS= read -r line; do
+            name="${line%%=*}"; build+=(--build-arg "${name#BUILD_}=$(fill "$line")")
+          done < <(env | grep -E '^BUILD_[A-Z0-9_]+=' || true)
+          docker build --provenance=false --build-arg "COMMIT=$COMMIT" "${build[@]}" --tag "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "ADDRESS=$ADDRESS" >> "$GITHUB_ENV"
+
+      - name: Put it online with no visitor
+        if: inputs.action == 'release'
+        run: |
+          # An old pass must not open a new, unchecked release.
+          $RUN --remove-tags checked 2>/dev/null || true
+          # The project's own settings: {commit}, {address} and {time} are filled in.
+          fill() { local v="${1#*=}"; v="${v//\{commit\}/$COMMIT}"; v="${v//\{time\}/$NOW}"; printf '%s' "${v//\{address\}/$ADDRESS}"; }
+          # Plain settings (SET_<NAME>) and the secrets the service reads (READS). When the project gives
+          # any, they are the whole list: a setting no longer written is removed, and a name left by a
+          # release that failed does not stay. With none of them, the service keeps the settings it has.
+          extra=(); sets=""; refs=""
+          while IFS= read -r line; do
+            name="${line%%=*}"; sets="$sets@@${name#SET_}=$(fill "$line")"
+          done < <(env | grep -E '^SET_[A-Z0-9_]+=' || true)
+          for pair in $READS; do refs="$refs,${pair%%=*}=${pair#*=}:latest"; done
+          [ -z "$sets" ] || extra+=(--set-env-vars "^@@^${sets#@@}")
+          [ -z "$refs" ] || extra+=(--set-secrets "${refs#,}")
+          gcloud run deploy "$SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" \
+            --image "$IMAGE" --service-account "$RUN_IDENTITY" \
+            --memory "$MEMORY" --max-instances "$MAX_INSTANCES" --min-instances 0 \
+            "${extra[@]}" --no-traffic --tag candidate --quiet 2> "$RUNNER_TEMP/deploy.err" || {
+            cat "$RUNNER_TEMP/deploy.err" >&2
+            echo "::error::The release could not be put online: $(grep -m1 '^ERROR' "$RUNNER_TEMP/deploy.err" | head -c 400)"
+            exit 1; }
+
+      - name: Check it at its own address
+        if: inputs.action == 'release'
+        run: |
+          read -r REVISION ADDRESS <<< "$($TRAFFIC candidate)"
+          [ -n "$REVISION" ] || { echo "::error::No candidate release was found."; exit 1; }
+          fail=""
+          seen="$(curl --silent --show-error --fail --max-time 30 --retry 3 "$ADDRESS$VERSION_PATH" || true)"
+          case "$seen" in *"$COMMIT"*) ;; *) fail="$fail $VERSION_PATH does not name $COMMIT (it says: ${seen:0:80})." ;; esac
+          for path in $CHECK_PATHS; do
+            code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 30 --retry 3 "$ADDRESS$path" || true)"
+            [ "$code" = "200" ] || fail="$fail $path answered $code."
+          done
+          {
+            echo "## Release of \`${COMMIT:0:12}\`"
+            echo "- Started by: $GITHUB_ACTOR"
+            echo "- Its own address: $ADDRESS"
+            echo "- Revision: \`$REVISION\`"
+            echo "- Serving the visitors: \`$($TRAFFIC serving)\` (unchanged)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$fail" ]; then
+            echo "- **Check: failed.**$fail The visitors are not affected. \`open\` will refuse." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Check failed:$fail"; exit 1
+          fi
+          $RUN --update-tags "checked=$REVISION"
+          echo "- **Check: passed.** Run \`open\` to send the visitors to it." >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------- open
+      - name: Send the visitors to the checked release
+        if: inputs.action == 'open'
+        run: |
+          read -r CHECKED _ <<< "$($TRAFFIC checked)"
+          read -r CANDIDATE _ <<< "$($TRAFFIC candidate)"
+          [ -n "$CHECKED" ] || { echo "::error::No release passed its check. Run release first."; exit 1; }
+          [ "$CHECKED" = "$CANDIDATE" ] || { echo "::error::The checked release is not the last one built."; exit 1; }
+          SERVING="$($TRAFFIC serving)"
+          [ "$SERVING" != "$CHECKED" ] || { echo "::error::$CHECKED already serves the visitors."; exit 1; }
+          $RUN --to-revisions "$CHECKED=100"
+          $RUN --remove-tags checked
+          [ -z "$SERVING" ] || $RUN --update-tags "previous=$SERVING"
+          {
+            echo "## Opened"
+            echo "- Started by: $GITHUB_ACTOR"
+            echo "- Serving the visitors: \`$CHECKED\`, at $($TRAFFIC url)"
+            echo "- Before it: \`${SERVING:-nothing}\`. Run \`go-back\` to return to it."
+            echo "- $VERSION_PATH now says: \`$(curl --silent --max-time 30 --retry 3 "$($TRAFFIC url)$VERSION_PATH" | head -c 80)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # A release that passed its check can still fail with the real visitors on it. It is watched for
+      # WATCH_MINUTES. Failing twice in a row, the visitors go back by themselves and an issue says so.
+      - name: Watch it with the visitors on it, and go back if it fails
+        if: inputs.action == 'open'
+        run: |
+          export SERVICE_ADDRESS="$($TRAFFIC url)"
+          bad="$(python3 .github/watch.py after-open)" && {
+            echo "- Watched for ${WATCH_MINUTES:-5} minutes with the visitors on it: nothing failed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
+          SERVING="$($TRAFFIC serving)"
+          # The image of a release is named after its commit.
+          IMAGE="$(gcloud run revisions describe "$SERVING" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)' 2>/dev/null)"
+          SERVING="$SERVING, commit ${IMAGE##*:}"
+          if [ -n "$PREVIOUS" ]; then
+            $RUN --to-revisions "$PREVIOUS=100"
+            $RUN --remove-tags previous
+            $RUN --remove-tags checked 2>/dev/null || true
+            did="The visitors were sent back to the release before (\`$PREVIOUS\`). The release that failed is $SERVING."
+            python3 .github/watch.py alert went-back "The release that was just opened failed with the visitors on it: $bad. $did"
+          else
+            did="There was no earlier release to go back to: the visitors are still on $SERVING."
+            python3 .github/watch.py alert still-down "The release that was just opened failed with the visitors on it: $bad. $did"
+          fi
+          echo "- **Failed with the visitors on it:** $bad. $did" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::The opened release failed with the visitors on it: $bad. $did"
+          exit 1
+
+      # ---------------------------------------------------------------- go-back
+      - name: Send the visitors back to the release before
+        if: inputs.action == 'go-back'
+        run: |
+          read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
+          [ -n "$PREVIOUS" ] || { echo "::error::There is no earlier release to go back to. Nothing changed."; exit 1; }
+          SERVING="$($TRAFFIC serving)"
+          $RUN --to-revisions "$PREVIOUS=100"
+          $RUN --remove-tags previous
+          $RUN --remove-tags checked 2>/dev/null || true
+          {
+            echo "## Went back"
+            echo "- Started by: $GITHUB_ACTOR"
+            echo "- Serving the visitors: \`$PREVIOUS\`, at $($TRAFFIC url)"
+            echo "- Left: \`$SERVING\`"
+            echo "- $VERSION_PATH now says: \`$(curl --silent --max-time 30 --retry 3 "$($TRAFFIC url)$VERSION_PATH" | head -c 80)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------ every action
+      # One line a person or a program can read, whatever the action was.
+      - name: Say where the service stands
+        if: always() && env.TRAFFIC != ''
+        run: |
+          URL="$($TRAFFIC url)"
+          read -r CHECKED CHECKED_AT <<< "$($TRAFFIC checked)"
+          read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
+          SAYS="$(curl --silent --max-time 30 --retry 3 "$URL$VERSION_PATH" | head -c 60 | tr -d '\n')"
+          echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none}"
