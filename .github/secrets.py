@@ -7,7 +7,7 @@
     .git/hooks/pre-commit                     run by git: the lines this commit adds
 
 Prints one line per hit, `where: kind` (a path and line, or a commit and path), and exits 1; prints
-nothing and exits 0 when clean. A key-like value is a known prefix (`sk_live_`, `AKIA`, a private
+nothing and exits 0 when clean; exits 2 when git could not be read, which is never "clean". A key-like value is a known prefix (`sk_live_`, `AKIA`, a private
 key's `-----BEGIN`, …) or a long random string given to a name ending in KEY, TOKEN, SECRET or
 PASSWORD. A key every browser receives (a publishable key, a web API key) counts too: it is no
 secret, and a repository that could become public still has no use for it. `install` leaves a hook already there, or a `core.hooksPath`, and says so.
@@ -51,7 +51,9 @@ def kinds_in(line):
 def git(top, *args):
     r = subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
-        sys.exit(f"git {' '.join(args)}: {r.stderr.strip()}")
+        # 2, never 1: 1 means "something found". A reading that could not happen must not pass for one that did.
+        print(f"git {' '.join(args)}: {r.stderr.strip()}", file=sys.stderr)
+        sys.exit(2)
     return r.stdout
 
 
