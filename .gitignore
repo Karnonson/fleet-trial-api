@@ -1,0 +1,4 @@
+# never an env file: this repository is public
+.env*
+!.env.example
+node_modules/
