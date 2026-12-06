@@ -126,6 +126,16 @@ jobs:
             echo "::error::Google refused this run, or the service cannot be read: $(grep -m1 -o -E "Permission [^(]*denied|NOT_FOUND[^,]*|ERROR: [^:]*:[^:]*" "$RUNNER_TEMP/refusal" | head -c 200)"
             exit 1; }
           echo "RUN=gcloud run services update-traffic $SERVICE --project $GCP_PROJECT --region $GCP_REGION --quiet" >> "$GITHUB_ENV"
+          # The commit a revision was built from. Google records its image by content, not by name: the name
+          # the release gave it, which is the commit, is read back from the image store.
+          cat > "$RUNNER_TEMP/commit-of" <<'SH'
+          image="$(gcloud run revisions describe "$1" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)' 2>/dev/null)"
+          case "$image" in
+            *@sha256:*) gcloud artifacts docker images list "${image%@*}" --include-tags --filter "version=\"${image##*@}\"" --format 'value(tags)' 2>/dev/null | tr ',;' '\n\n' | grep -E -m1 '^[0-9a-f]{40}$' ;;
+            *) echo "${image##*:}" ;;
+          esac
+          SH
+          echo "COMMIT_OF=bash $RUNNER_TEMP/commit-of" >> "$GITHUB_ENV"
           echo "DOOR=gcloud run services update $SERVICE --project $GCP_PROJECT --region $GCP_REGION --quiet --ingress" >> "$GITHUB_ENV"
 
       # ---------------------------------------------------------------- release
@@ -249,9 +259,7 @@ jobs:
             echo "- Watched for ${WATCH_MINUTES:-5} minutes with the visitors on it: nothing failed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
           SERVING="$($TRAFFIC serving)"
-          # The image of a release is named after its commit.
-          IMAGE="$(gcloud run revisions describe "$SERVING" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)' 2>/dev/null)"
-          SERVING="$SERVING, commit ${IMAGE##*:}"
+          SERVING="$SERVING, commit $($COMMIT_OF "$SERVING" || echo unknown)"
           if [ -n "$PREVIOUS" ]; then
             $RUN --to-revisions "$PREVIOUS=100"
             $RUN --remove-tags previous
@@ -320,8 +328,8 @@ jobs:
           [ -n "$($TRAFFIC closed)" ] || { echo "::error::The service is not closed. Nothing changed."; exit 1; }
           URL="${PUBLIC_ADDRESS:-$($TRAFFIC url)}"
           SERVING="$($TRAFFIC serving)"
-          IMAGE="$(gcloud run revisions describe "$SERVING" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)')"
-          WANT="${IMAGE##*:}"                      # the image of a release is named after its commit
+          WANT="$($COMMIT_OF "$SERVING" || true)"
+          [ -n "$WANT" ] || { echo "::error::The commit of $SERVING could not be read: nothing to prove the site against. Nothing changed."; exit 1; }
           $DOOR all
           fail="nothing was read"
           for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -358,9 +366,6 @@ jobs:
           read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
           SAYS="$(curl --silent --max-time 30 --retry 3 "$URL$VERSION_PATH" | head -c 60 | tr -d '\n')"
           CLOSED="$($TRAFFIC closed)"
-          # Closed, nothing can be read from outside: the commit is the one the serving image is named after.
-          if [ -n "$CLOSED" ]; then
-            IMAGE="$(gcloud run revisions describe "$($TRAFFIC serving)" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)' 2>/dev/null)"
-            SAYS="${IMAGE##*:}"
-          fi
+          # Closed, nothing can be read from outside: the commit is the one the serving release was built from.
+          [ -z "$CLOSED" ] || SAYS="$($COMMIT_OF "$($TRAFFIC serving)" || true)"
           echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none} closed=${CLOSED:-no}"
