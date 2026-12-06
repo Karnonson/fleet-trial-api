@@ -356,6 +356,31 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           python3 .github/watch.py reopened "The site was reopened by $GITHUB_ACTOR, on commit ${WANT:0:12}. Its pages answer."
 
+      # The previews are another service, with its own identity, and they can read secrets too: a site that
+      # is shut with its previews open is not shut. Main may act as the previews' identity (setup.sh).
+      - name: Get the previews' identity
+        id: previews
+        if: (inputs.action == 'close' || inputs.action == 'reopen') && env.PREVIEW_SERVICE != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ env.PREVIEW_WIF_PROVIDER }}
+          service_account: ${{ env.PREVIEW_IDENTITY }}
+          export_environment_variables: false
+
+      - name: Shut or reopen the previews with the site
+        if: (inputs.action == 'close' || inputs.action == 'reopen') && env.PREVIEW_SERVICE != ''
+        env:
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ${{ steps.previews.outputs.credentials_file_path }}
+          DOOR_TO: ${{ inputs.action == 'close' && 'internal' || 'all' }}
+        run: |
+          gcloud run services update "$PREVIEW_SERVICE" --project "${PREVIEW_PROJECT:-$GCP_PROJECT}" --region "$GCP_REGION" \
+            --ingress "$DOOR_TO" --quiet 2> "$RUNNER_TEMP/previews.err" || {
+            echo "- **The previews were not changed:** $(grep -m1 '^ERROR' "$RUNNER_TEMP/previews.err" | head -c 300)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::The site itself is done, and the previews ($PREVIEW_SERVICE) could not be set to '$DOOR_TO': $(grep -m1 '^ERROR' "$RUNNER_TEMP/previews.err" | head -c 300)"
+            exit 1; }
+          echo "- The previews ($PREVIEW_SERVICE): door set to \`$DOOR_TO\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "PREVIEWS=$DOOR_TO" >> "$GITHUB_ENV"
+
       # ------------------------------------------------------------ every action
       # One line a person or a program can read, whatever the action was.
       - name: Say where the service stands
@@ -368,4 +393,4 @@ jobs:
           CLOSED="$($TRAFFIC closed)"
           # Closed, nothing can be read from outside: the commit is the one the serving release was built from.
           [ -z "$CLOSED" ] || SAYS="$($COMMIT_OF "$($TRAFFIC serving)" || true)"
-          echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none} closed=${CLOSED:-no}"
+          echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none} closed=${CLOSED:-no}${PREVIEWS:+ previews-door=$PREVIEWS}"
