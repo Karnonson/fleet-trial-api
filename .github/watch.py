@@ -5,6 +5,8 @@
                             Exits 3, printing what failed, as soon as it has failed twice in a row.
     watch.py alert <labels> <what happened>
                             says it in the repository: one open issue per incident, never a second one.
+    watch.py closed <what happened> | reopened <what happened>
+                            says that the site was closed on purpose, and that it was let open again.
     watch.py scheduled      the watch that runs by itself: is the site answering? Failing twice in a row,
                             it opens an issue, and when a release was opened less than GO_BACK_WITHIN_MINUTES
                             ago it starts the way back. Answering again, it says so and closes what it opened.
@@ -28,6 +30,7 @@ E = os.environ
 LABEL = "pipeline-alert"          # every issue of the watch
 DOWN = "still-down"               # the site is failing now
 BACK = "went-back"                # the visitors were sent back: the release that failed is still to fix
+CLOSED = "closed"                 # the site was shut to everyone on purpose (release.yml: close)
 NOW = datetime.now(timezone.utc)
 STAMP = "%Y-%m-%d %H:%M UTC"
 
@@ -86,12 +89,36 @@ def run_link() -> str:
     return f"{E.get('GITHUB_SERVER_URL', 'https://github.com')}/{E.get('GITHUB_REPOSITORY', '')}/actions/runs/{E.get('GITHUB_RUN_ID', '')}"
 
 
+def make_labels() -> None:
+    for name, color, about in ((LABEL, "B60205", "Raised by the pipeline's watch"), (DOWN, "D93F0B", "The site is failing now"),
+                               (BACK, "FBCA04", "The visitors were sent back: the release that failed is to fix"),
+                               (CLOSED, "5319E7", "The site is shut to everyone, on purpose")):
+        gh("label", "create", name, "--color", color, "--description", about, check=False)
+
+
+def closed(what: str) -> None:
+    """One open issue while the site is shut. It says that it is, never why: the reason is not for a public page."""
+    make_labels()
+    text = f"{what}\n\n- Seen: {NOW.strftime(STAMP)}\n- Run: {run_link()}\n\nTo let the visitors back: the `reopen` action of the Release workflow."
+    already = [i for i in open_alerts() if CLOSED in labels(i)]
+    if already:
+        gh("issue", "comment", str(already[0]["number"]), "--body", text)
+        return
+    print(gh("issue", "create", "--title", "The site is closed to visitors", "--label", LABEL, "--label", CLOSED, "--body", text))
+
+
+def reopened(what: str) -> None:
+    for issue in open_alerts():
+        if CLOSED in labels(issue):
+            number = str(issue["number"])
+            gh("issue", "comment", number, "--body", f"{what}\n\n- Seen: {NOW.strftime(STAMP)}\n- Run: {run_link()}")
+            gh("issue", "close", number)
+
+
 def alert(wanted: str, what: str) -> None:
     """`wanted`: the labels of the incident, separated by commas."""
     want = [w for w in wanted.split(",") if w]
-    for name, color, about in ((LABEL, "B60205", "Raised by the pipeline's watch"), (DOWN, "D93F0B", "The site is failing now"),
-                               (BACK, "FBCA04", "The visitors were sent back: the release that failed is to fix")):
-        gh("label", "create", name, "--color", color, "--description", about, check=False)
+    make_labels()
     text = f"{what}\n\n- Address watched: {address()}\n- Seen: {NOW.strftime(STAMP)}\n- Run: {run_link()}"
     ongoing = [i for i in open_alerts() if DOWN in labels(i)]
     if ongoing:                                  # the same incident: add to it, raise no second issue
@@ -147,8 +174,11 @@ def opened_lately() -> bool:
 
 
 def scheduled() -> int:
-    bad = failing(60)
     mine = open_alerts()
+    if any(CLOSED in labels(i) for i in mine):   # shut on purpose: it answers nobody, and that is no failure
+        print("The site is closed on purpose: not read.")
+        return 0
+    bad = failing(60)
     ongoing = [i for i in mine if DOWN in labels(i)]
     if not bad:
         for issue in ongoing:                    # it is back
@@ -185,7 +215,9 @@ if __name__ == "__main__":
         sys.exit(after_open())
     if mode == "alert" and len(sys.argv) == 4:
         alert(sys.argv[2], sys.argv[3])
+    elif mode in ("closed", "reopened") and len(sys.argv) == 3:
+        (closed if mode == "closed" else reopened)(sys.argv[2])
     elif mode == "scheduled":
         sys.exit(scheduled())
     else:
-        sys.exit("usage: watch.py after-open | alert <labels> <what happened> | scheduled")
+        sys.exit("usage: watch.py after-open | alert <labels> <what happened> | closed <what> | reopened <what> | scheduled")

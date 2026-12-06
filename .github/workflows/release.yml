@@ -1,8 +1,10 @@
 # Fleet's Cloud Run pipeline, copied once into this project (fleet: pipelines/cloud-run.md). This copy is the
-# project's own. Three actions, one run at a time, and `where`, which changes nothing:
+# project's own. Five actions, one run at a time, and `where`, which changes nothing:
 #   release  builds a commit of main, puts it online where no visitor reaches it, checks it, and stops
 #   open     sends the visitors to the release that was checked
 #   go-back  sends the visitors back to the release that served before
+#   close    shuts the service to everyone, at once: for a break-in, or a harm that going back would not stop
+#   reopen   lets the visitors back, proves what they are on, and closes again if it does not answer
 #   where    says which commit the visitors are on, and what is waiting
 # Each run ends with one line starting "PIPELINE:" that says where the service stands.
 name: Release
@@ -13,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: release, open, go-back, or where (changes nothing)
+        description: release, open, go-back, close (shuts the site to everyone), reopen, or where (changes nothing)
         type: choice
-        options: [release, open, go-back, where]
+        options: [release, open, go-back, close, reopen, where]
         default: release
       commit:
         description: "release only: the commit of main to release (empty: the newest)"
@@ -110,6 +112,8 @@ jobs:
           want = sys.argv[1]
           if want == "url":
               print(s["status"]["url"])
+          elif want == "closed":       # Google answers 404 to everyone outside while the door is `internal`
+              print("yes" if s["metadata"].get("annotations", {}).get("run.googleapis.com/ingress") == "internal" else "")
           elif want == "serving":
               print(next((r["revisionName"] for r in rows if r.get("percent") == 100), ""))
           else:
@@ -122,6 +126,7 @@ jobs:
             echo "::error::Google refused this run, or the service cannot be read: $(grep -m1 -o -E "Permission [^(]*denied|NOT_FOUND[^,]*|ERROR: [^:]*:[^:]*" "$RUNNER_TEMP/refusal" | head -c 200)"
             exit 1; }
           echo "RUN=gcloud run services update-traffic $SERVICE --project $GCP_PROJECT --region $GCP_REGION --quiet" >> "$GITHUB_ENV"
+          echo "DOOR=gcloud run services update $SERVICE --project $GCP_PROJECT --region $GCP_REGION --quiet --ingress" >> "$GITHUB_ENV"
 
       # ---------------------------------------------------------------- release
       - name: Build and store the image
@@ -177,6 +182,20 @@ jobs:
         run: |
           read -r REVISION ADDRESS <<< "$($TRAFFIC candidate)"
           [ -n "$REVISION" ] || { echo "::error::No candidate release was found."; exit 1; }
+          # A closed service answers nobody, this run included: nothing can be read from outside. The release
+          # that repairs it takes the place of the one that was closed, behind the shut door. `reopen` proves
+          # it with the first request, and closes again if it fails. There is no way back to what was closed.
+          if [ -n "$($TRAFFIC closed)" ]; then
+            $RUN --to-revisions "$REVISION=100"
+            $RUN --remove-tags previous 2>/dev/null || true
+            {
+              echo "## Release of \`${COMMIT:0:12}\`, behind the closed door"
+              echo "- Started by: $GITHUB_ACTOR"
+              echo "- Revision: \`$REVISION\`. It will serve the visitors at \`reopen\`."
+              echo "- **Not checked:** the service is closed, so nothing can read it. \`reopen\` checks it and closes again if it fails."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           fail=""
           seen="$(curl --silent --show-error --fail --max-time 30 --retry 3 "$ADDRESS$VERSION_PATH" || true)"
           case "$seen" in *"$COMMIT"*) ;; *) fail="$fail $VERSION_PATH does not name $COMMIT (it says: ${seen:0:80})." ;; esac
@@ -202,6 +221,7 @@ jobs:
       - name: Send the visitors to the checked release
         if: inputs.action == 'open'
         run: |
+          [ -z "$($TRAFFIC closed)" ] || { echo "::error::The service is closed. Run reopen: it serves the last release made."; exit 1; }
           read -r CHECKED _ <<< "$($TRAFFIC checked)"
           read -r CANDIDATE _ <<< "$($TRAFFIC candidate)"
           [ -n "$CHECKED" ] || { echo "::error::No release passed its check. Run release first."; exit 1; }
@@ -264,6 +284,70 @@ jobs:
             echo "- $VERSION_PATH now says: \`$(curl --silent --max-time 30 --retry 3 "$($TRAFFIC url)$VERSION_PATH" | head -c 80)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ------------------------------------------------------------------ close
+      # For a break-in, or any harm that an older release would not stop. It takes seconds, builds nothing
+      # and deletes nothing: every release, every log and every piece of stored data stays as it was.
+      - name: Shut the service to everyone
+        if: inputs.action == 'close'
+        run: |
+          URL="${PUBLIC_ADDRESS:-$($TRAFFIC url)}"
+          if [ -n "$($TRAFFIC closed)" ]; then
+            echo "- Already closed. Nothing changed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            $DOOR internal
+            $RUN --remove-tags checked 2>/dev/null || true
+          fi
+          # Proven from outside: the address must stop answering. Google takes a few seconds to shut the door.
+          code=200
+          for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 15 "$URL$VERSION_PATH" || true)"
+            [ "$code" != "200" ] && break
+            sleep 5
+          done
+          [ "$code" != "200" ] || { echo "::error::The door was shut on Google's side, and $URL still answers 200 after a minute. Look at the host now."; exit 1; }
+          {
+            echo "## Closed"
+            echo "- Started by: $GITHUB_ACTOR"
+            echo "- $URL$VERSION_PATH now answers $code to everyone."
+            echo "- Nothing was deleted. Run \`reopen\` to let the visitors back."
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/watch.py closed "The site was closed to every visitor by $GITHUB_ACTOR. Its address answers $code. Nothing was deleted."
+
+      # ----------------------------------------------------------------- reopen
+      - name: Let the visitors back, and close again if it does not answer
+        if: inputs.action == 'reopen'
+        run: |
+          [ -n "$($TRAFFIC closed)" ] || { echo "::error::The service is not closed. Nothing changed."; exit 1; }
+          URL="${PUBLIC_ADDRESS:-$($TRAFFIC url)}"
+          SERVING="$($TRAFFIC serving)"
+          IMAGE="$(gcloud run revisions describe "$SERVING" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)')"
+          WANT="${IMAGE##*:}"                      # the image of a release is named after its commit
+          $DOOR all
+          fail="nothing was read"
+          for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            fail=""
+            seen="$(curl --silent --fail --max-time 20 "$URL$VERSION_PATH" || true)"
+            case "$seen" in *"$WANT"*) ;; *) fail="$fail $VERSION_PATH does not name $WANT (it says: ${seen:0:80})." ;; esac
+            for path in $CHECK_PATHS; do
+              code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 20 "$URL$path" || true)"
+              [ "$code" = "200" ] || fail="$fail $path answered $code."
+            done
+            [ -z "$fail" ] && break
+            sleep 5
+          done
+          if [ -n "$fail" ]; then
+            $DOOR internal
+            echo "- **Reopened, failed, and closed again:**$fail" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Reopened and closed again:$fail"; exit 1
+          fi
+          {
+            echo "## Reopened"
+            echo "- Started by: $GITHUB_ACTOR"
+            echo "- Serving the visitors: \`$SERVING\`, commit \`${WANT:0:12}\`, at $URL"
+            echo "- $VERSION_PATH and $CHECK_PATHS answer."
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/watch.py reopened "The site was reopened by $GITHUB_ACTOR, on commit ${WANT:0:12}. Its pages answer."
+
       # ------------------------------------------------------------ every action
       # One line a person or a program can read, whatever the action was.
       - name: Say where the service stands
@@ -273,4 +357,10 @@ jobs:
           read -r CHECKED CHECKED_AT <<< "$($TRAFFIC checked)"
           read -r PREVIOUS _ <<< "$($TRAFFIC previous)"
           SAYS="$(curl --silent --max-time 30 --retry 3 "$URL$VERSION_PATH" | head -c 60 | tr -d '\n')"
-          echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none}"
+          CLOSED="$($TRAFFIC closed)"
+          # Closed, nothing can be read from outside: the commit is the one the serving image is named after.
+          if [ -n "$CLOSED" ]; then
+            IMAGE="$(gcloud run revisions describe "$($TRAFFIC serving)" --project "$GCP_PROJECT" --region "$GCP_REGION" --format 'value(spec.containers[0].image)' 2>/dev/null)"
+            SAYS="${IMAGE##*:}"
+          fi
+          echo "PIPELINE: visitors=$URL commit=${SAYS:-unknown} checked=${CHECKED:-none} checked-at=${CHECKED_AT:-none} previous=${PREVIOUS:-none} closed=${CLOSED:-no}"
